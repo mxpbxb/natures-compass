@@ -1,27 +1,34 @@
-﻿//! Nature's Compass for Horizon: a port of Nature's Compass by ChaosTheDude (CC BY-NC-SA 4.0), for
-//! personal use.
+﻿//! Nature's Compass for Horizon: a port of Nature's Compass by ChaosTheDude (CC BY-NC-SA 4.0).
 //!
-//! Right-click the compass to open a menu of the world's biomes (six rows, paged). Pick one and the
-//! server looks for the nearest of it from where you stand (the game's own `/locate biome`). The
-//! compass then points at it, as a lodestone compass points at its lodestone, and while you hold it
-//! the line over the hotbar gives the biome, its coordinates, how far it is and which way to turn.
+//! Right-click the compass for the biome screen: every biome of the world, vanilla's and the mods',
+//! in a list that scrolls, with a search field and sorting by name or by mod. Pick one and the
+//! server looks for the nearest of it from where you stand (the game's own biome search, as
+//! `/locate biome`). The compass then points at it, as a lodestone compass points at its
+//! lodestone, and while you hold it the line over the hotbar gives the biome, its coordinates, how
+//! far it is and which way to turn. Without the screen (a client that can't open it) a chest menu
+//! of the biomes, paged, does the same.
+
+mod ui;
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use horizon_client::mod_api::{
-    Flow, Hooks, Host, InventoryTickEvent, ItemStack, MenuClickedEvent, MenuClosedEvent,
-    NativeServerPlayer, ServerTickEvent, StackData, Tag, Text, UseItemEvent,
+    ClientTickPostEvent, Flow, Hooks, Host, InventoryTickEvent, ItemStack, MenuClickedEvent,
+    MenuClosedEvent, NativeServerPlayer, NetFromClientEvent, NetFromServerEvent,
+    ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
+    ScreenRenderPostEvent, ServerTickEvent, StackData, Tag, Text, UseItemEvent,
 };
+
+use ui::{COMPASS, MOD_ID, UI, Ui};
 
 pub fn hooks() -> Box<dyn Hooks> {
     Box::new(Mod)
 }
 
 struct Mod;
-
-const COMPASS: &str = "naturescompass:naturescompass";
 const TRACKER: &str = "minecraft:lodestone_tracker";
 const CUSTOM: &str = "minecraft:custom_data";
 
@@ -54,6 +61,18 @@ fn pretty(id: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The mod a biome comes from, by its namespace: `biomesoplenty:crag` -> "Biomes O' Plenty".
+fn source(id: &str) -> String {
+    match id.split(':').next().unwrap_or("") {
+        "minecraft" => "Minecraft".to_owned(),
+        "biomesoplenty" => "Biomes O' Plenty".to_owned(),
+        "terralith" => "Terralith".to_owned(),
+        "byg" => "Oh The Biomes You'll Go".to_owned(),
+        "regions_unexplored" => "Regions Unexplored".to_owned(),
+        ns => pretty(&format!("x:{ns}")),
+    }
 }
 
 /// An item that looks like the biome, by the words in its name.
@@ -210,43 +229,86 @@ fn parse_coords(line: &str) -> Option<(i32, Option<i32>, i32)> {
     Some((x, parts[1].parse().ok(), z))
 }
 
-/// The nearest `biome` from `at` in `dimension`: the game's `/locate biome`, run as the console.
-/// Its answer names the coordinates; when it can't be read (another language, a changed message),
-/// three distances from points 256 blocks apart place it.
-fn locate(host: &mut dyn Host, dimension: &str, at: [i32; 3], biome: &str) -> Option<Found> {
-    let run = |host: &mut dyn Host, x: i32, z: i32| {
-        host.run_command_captured(&format!(
-            "execute in {dimension} positioned {x} {} {z} run locate biome {biome}",
-            at[1]
-        ))
-    };
-    let first = run(host, at[0], at[2]);
-    if !first.ran {
-        return None;
-    }
-    for line in &first.output {
-        if let Some((x, y, z)) = parse_coords(&line.plain()) {
-            return Some(Found { biome: biome.to_owned(), dimension: dimension.to_owned(), x, y: y.unwrap_or(at[1]), z });
+/// The coordinates in a locate answer's component (as JSON): the arguments of its
+/// `chat.coordinates` part, whatever language the server has (or hasn't) loaded.
+fn coords_in_component(json: &str) -> Option<(i32, Option<i32>, i32)> {
+    let at = json.find("\"chat.coordinates\"")?;
+    // The object holding it: its `with` may come before or after its `translate`.
+    let b = json.as_bytes();
+    let (mut depth, mut start) = (0i32, None);
+    for i in (0..at).rev() {
+        match b[i] {
+            b'}' | b']' => depth += 1,
+            b'{' | b'[' if depth > 0 => depth -= 1,
+            b'{' => {
+                start = Some(i);
+                break;
+            }
+            _ => {}
         }
     }
-    // Trilateration from the distances (`/locate` gives the distance as its result).
-    let s = 256.0f64;
-    let r0 = f64::from(first.result);
-    let east = run(host, at[0] + s as i32, at[2]);
-    let south = run(host, at[0], at[2] + s as i32);
-    if !east.ran || !south.ran {
+    let object = &json[start?..];
+    let with = object.find("\"with\"")?;
+    let rest = &object[with + 6..];
+    let open = rest.find('[')?;
+    let mut depth = 0;
+    let mut end = None;
+    for (i, c) in rest[open..].char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let args = &rest[open + 1..end?];
+    // The three arguments: numbers or `~`, bare or in strings, maybe in `{"text": ...}` objects.
+    let mut found: Vec<Option<i32>> = Vec::new();
+    let b = args.as_bytes();
+    let mut i = 0;
+    while i < b.len() && found.len() < 3 {
+        let c = b[i];
+        if c == b'~' {
+            found.push(None);
+            i += 1;
+        } else if c == b'-' || c.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            found.push(args[start..i].parse().ok());
+        } else {
+            i += 1;
+        }
+    }
+    match found.as_slice() {
+        [Some(x), y, Some(z)] => Some((*x, *y, *z)),
+        _ => None,
+    }
+}
+
+/// The nearest `biome` from `at` in `dimension`: the game's `/locate biome` (its biome search), run
+/// as the console. The coordinates are read from the answer's own parts, not its wording.
+fn locate(host: &mut dyn Host, dimension: &str, at: [i32; 3], biome: &str) -> Option<Found> {
+    let answer = host.run_command_captured(&format!(
+        "execute in {dimension} positioned {} {} {} run locate biome {biome}",
+        at[0], at[1], at[2]
+    ));
+    if !answer.ran {
         return None;
     }
-    let (r1, r2) = (f64::from(east.result), f64::from(south.result));
-    let dx = (r0 * r0 - r1 * r1 + s * s) / (2.0 * s);
-    let dz = (r0 * r0 - r2 * r2 + s * s) / (2.0 * s);
-    Some(Found {
-        biome: biome.to_owned(),
-        dimension: dimension.to_owned(),
-        x: at[0] + dx.round() as i32,
-        y: at[1],
-        z: at[2] + dz.round() as i32,
-    })
+    let found = answer
+        .output
+        .iter()
+        .find_map(|line| coords_in_component(&line.component().to_string()).or_else(|| parse_coords(&line.plain())))?;
+    let (x, y, z) = found;
+    Some(Found { biome: biome.to_owned(), dimension: dimension.to_owned(), x, y: y.unwrap_or(at[1]), z })
 }
 
 // ---- The compass's own data ----
@@ -325,6 +387,16 @@ fn arrow(position: [f64; 3], yaw: f32, f: &Found) -> &'static str {
 }
 
 static HUD_TICK: Mutex<u32> = Mutex::new(0);
+
+/// Whether the screen open is this mod's own.
+fn ours(host: &dyn Host, id: &str) -> bool {
+    id == "mod" && host.mod_screen() == Some(MOD_ID)
+}
+
+fn blink() -> bool {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    ms / 500 % 2 == 0
+}
 
 impl Mod {
     fn open(&self, host: &mut dyn Host, uuid: u128, page: usize, list: Option<Vec<String>>) {
@@ -436,6 +508,108 @@ impl Hooks for Mod {
         }
     }
 
+    /// The biome screen chose a biome: search for it.
+    fn net_from_client(&self, host: &mut dyn Host, event: &mut NetFromClientEvent<'_>) {
+        if event.channel != ui::SEARCH {
+            return;
+        }
+        let Ok(biome) = std::str::from_utf8(event.data) else { return };
+        let known = biome_list(host);
+        if known.iter().any(|b| b == biome)
+            && let Ok(mut s) = SEARCHES.lock()
+        {
+            s.push((event.player, biome.to_owned()));
+        }
+    }
+
+    /// The server sends the biomes: the screen opens with them.
+    fn net_from_server(&self, host: &mut dyn Host, event: &mut NetFromServerEvent<'_>) {
+        if event.channel != ui::OPEN {
+            return;
+        }
+        let Some((biomes, current)) = ui::decode_open(event.data) else { return };
+        if let Ok(mut u) = UI.lock() {
+            *u = Ui::Open(ui::Screen::new(biomes, current));
+        }
+        if host.mod_screen() != Some(MOD_ID)
+            && !host.mod_screen_open(MOD_ID)
+            && let Ok(mut u) = UI.lock()
+        {
+            *u = Ui::Closed;
+        }
+    }
+
+    /// Sends what the screen chose, closes it after, and forgets a screen Escape closed.
+    fn client_tick_post(&self, host: &mut dyn Host, _: &mut ClientTickPostEvent) {
+        let out = ui::OUTBOX.lock().map(|mut o| std::mem::take(&mut *o)).unwrap_or_default();
+        for (channel, data) in out.messages {
+            let _ = host.net_send_to_server(channel, &data);
+        }
+        if out.close {
+            host.mod_screen_close(MOD_ID);
+        }
+        if host.mod_screen() != Some(MOD_ID)
+            && let Ok(mut u) = UI.lock()
+        {
+            *u = Ui::Closed;
+        }
+    }
+
+    fn screen_render_post(&self, host: &dyn Host, event: &mut ScreenRenderPostEvent<'_>) {
+        if ours(host, event.screen.id) {
+            ui::draw(host, event.batch, event.screen.rect, event.screen.mouse, blink());
+        }
+    }
+
+    fn screen_char_typed_pre(&self, host: &dyn Host, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
+        if !ours(host, event.screen.id) {
+            return Flow::Continue;
+        }
+        ui::typed(event.screen.rect, event.c);
+        Flow::Cancel
+    }
+
+    /// Every key but Escape is the screen's: the inventory key doesn't close it while typing.
+    fn screen_key_pressed_pre(&self, host: &dyn Host, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
+        if !ours(host, event.screen.id) || event.key == "key.keyboard.escape" {
+            return Flow::Continue;
+        }
+        ui::key(event.screen.rect, event.key);
+        Flow::Cancel
+    }
+
+    fn screen_mouse_button_pressed_pre(&self, host: &dyn Host, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
+        if !ours(host, event.screen.id) {
+            return Flow::Continue;
+        }
+        ui::pressed(event.screen.rect, event.screen.mouse, event.button);
+        Flow::Cancel
+    }
+
+    fn screen_mouse_button_released_pre(&self, host: &dyn Host, event: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
+        if !ours(host, event.screen.id) {
+            return Flow::Continue;
+        }
+        ui::released();
+        Flow::Cancel
+    }
+
+    fn screen_mouse_dragged_pre(&self, host: &dyn Host, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
+        if !ours(host, event.screen.id) {
+            return Flow::Continue;
+        }
+        ui::dragged(event.screen.rect, event.screen.mouse);
+        Flow::Cancel
+    }
+
+    fn screen_mouse_scrolled_pre(&self, host: &dyn Host, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
+        if !ours(host, event.screen.id) {
+            return Flow::Continue;
+        }
+        ui::scrolled(event.screen.rect, event.scroll[1]);
+        Flow::Cancel
+    }
+
     fn menu_closed(&self, _: &mut dyn Host, event: &mut MenuClosedEvent) {
         if let Ok(mut open) = OPEN.lock()
             && open.get(&event.uuid).is_some_and(|o| o.window == event.window)
@@ -474,7 +648,12 @@ impl Hooks for Mod {
     fn server_tick(&self, host: &mut dyn Host, _: &mut ServerTickEvent<'_>) {
         let pending: Vec<_> = PENDING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
         for uuid in pending {
-            self.open(host, uuid, 0, None);
+            // The biome screen; the chest menu for a client that can't take it.
+            let list = biome_list(host);
+            let current = host.held_stack(uuid).filter(|s| &*s.item == COMPASS).and_then(|s| found_on(&s)).map(|f| f.biome);
+            if host.net_send_to_player(uuid, ui::OPEN, &ui::encode_open(&list, current.as_deref())).is_err() {
+                self.open(host, uuid, 0, Some(list));
+            }
         }
         let searches: Vec<_> = SEARCHES.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default();
         for (uuid, biome) in searches {
@@ -505,6 +684,28 @@ mod tests {
         assert_eq!(parse_coords("The nearest Plains is at [120, 64, -340] (362 blocks away)"), Some((120, Some(64), -340)));
         assert_eq!(parse_coords("The nearest Plains is at [-5, ~, 9] (10 blocks away)"), Some((-5, None, 9)));
         assert_eq!(parse_coords("Could not find"), None);
+    }
+
+    #[test]
+    fn coordinates_come_from_the_answers_parts() {
+        // As Text::translate writes it, with the language's text missing (only the key).
+        let json = r#"{"translate":"commands.locate.biome.success","with":[{"text":"biomesoplenty:crag"},{"extra":[{"translate":"chat.coordinates","with":["-1234","88","5678"]},"]"],"text":"["},{"text":"5000"}]}"#;
+        assert_eq!(coords_in_component(json), Some((-1234, Some(88), 5678)));
+        let tilde = r#"{"translate":"chat.coordinates","with":[{"text":"12"},{"text":"~"},{"text":"-7"}]}"#;
+        assert_eq!(coords_in_component(tilde), Some((12, None, -7)));
+        // Exactly what Horizon's /locate biome answers (its plain text is only the key on a server).
+        let real = r#"{"translate":"commands.locate.biome.success","with":[{"text":"biomesoplenty:crag"},{"click_event":{"action":"suggest_command","command":"/tp @s -1234 88 5678"},"color":"green","extra":[{"translate":"chat.coordinates","with":[-1234,88,5678]},{"text":"]"}],"hover_event":{"action":"show_text","value":{"translate":"chat.coordinates.tooltip"}},"text":"["},5000]}"#;
+        assert_eq!(coords_in_component(real), Some((-1234, Some(88), 5678)));
+        let with_first = r#"{"with":[{"text":"biomesoplenty:crag"},{"text":"[","extra":[{"with":["3","70","-4"],"translate":"chat.coordinates"},"]"]},"9"],"translate":"commands.locate.biome.success"}"#;
+        assert_eq!(coords_in_component(with_first), Some((3, Some(70), -4)));
+        assert_eq!(coords_in_component(r#"{"translate":"commands.locate.biome.not_found","with":["x"]}"#), None);
+    }
+
+    #[test]
+    fn biomes_name_their_mod() {
+        assert_eq!(source("biomesoplenty:crag"), "Biomes O' Plenty");
+        assert_eq!(source("minecraft:plains"), "Minecraft");
+        assert_eq!(source("cool_mod:x"), "Cool Mod");
     }
 
     #[test]

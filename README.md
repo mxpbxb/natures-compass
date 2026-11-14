@@ -13,8 +13,10 @@ A compass that finds biomes, for [Horizon](https://playhorizon.dev). A port of
   S L S
   ```
 
-- **Right-click** it for every biome, in a chest-style menu with pages. Click one to search for the
-  nearest of it in the dimension you are in (a Nether biome is found from the Nether).
+- **Right-click** it for the biome screen: every biome, modded ones included, in a scrolling list with
+  the mod each comes from. Type to filter by name or mod, and sort by name or by mod. Double-click a
+  biome, or select it and press Search (or Enter), to search for the nearest of it in the dimension you
+  are in (a Nether biome is found from the Nether).
 - When it is found, the needle **points to it**, and the action bar shows its coordinates and how far
   away it is. While nothing is found, the needle spins.
 - Search again whenever you like; the compass remembers the last biome it found.
@@ -29,7 +31,7 @@ Install both from the launcher's Mods page, then press Build:
 
 ## Not ported
 
-The original's info screen, teleporting, sort modes and per-biome settings. The search uses the game's
+The original's info screen, teleporting and per-biome settings. The search uses the game's
 own biome locator.
 
 ## Building
@@ -37,7 +39,7 @@ own biome locator.
 `python3 tools/gen_naturescompass.py NaturesCompass-1.18.2-1.9.7-forge.jar content` writes the content mod
 from the original jar (its textures and item names). `cargo horizon-mod build` in `content/` makes the
 `.hmod`. `native/` is the native mod's source, built by the Horizon launcher (`native-build`);
-`python3 tools/packnative.py native naturescompass_native-1.9.7-horizon.1.hnmod` packs it.
+`python3 tools/packnative.py native naturescompass_native-1.9.7-horizon.2.hnmod` packs it.
 
 ## Credits and licence
 
