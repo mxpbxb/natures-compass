@@ -1,0 +1,19 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "equipment",
+  "group": "tools",
+  "key": {
+    "S": "#minecraft:saplings",
+    "L": "#minecraft:logs",
+    "C": "minecraft:compass"
+  },
+  "pattern": [
+    "SLS",
+    "LCL",
+    "SLS"
+  ],
+  "result": {
+    "count": 1,
+    "id": "naturescompass:naturescompass"
+  }
+}

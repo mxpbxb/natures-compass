@@ -1,0 +1,16 @@
+Nature's Compass for Horizon
+Copyright (c) 2026 mxpbxb
+
+Based on Nature's Compass, copyright (c) ChaosTheDude (Matt Czyr):
+https://github.com/MattCzyr/NaturesCompass
+
+Changes: ported to Horizon. The item, recipe and item model are written for Horizon's content format; the
+biome search, the biome menu and the needle are new code (native/). The compass textures and item
+names are the original's, unchanged.
+
+This work, like the original, is licensed under the Creative Commons Attribution-NonCommercial-ShareAlike
+4.0 International License (CC BY-NC-SA 4.0). To view a copy of this license, visit
+https://creativecommons.org/licenses/by-nc-sa/4.0/legalcode
+
+You may share and adapt it for non-commercial purposes, giving appropriate credit and distributing your
+contributions under the same license. It is provided as is, without warranties of any kind.
