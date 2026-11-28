@@ -21,6 +21,15 @@ A compass that finds biomes, for [Horizon](https://playhorizon.dev). A port of
   away it is. While nothing is found, the needle spins.
 - Search again whenever you like; the compass remembers the last biome it found.
 
+## Modded biomes
+
+The list is every biome the world registers, so a biome mod's biomes appear without anything here
+knowing about it: Gensokyo Legacy's 17 (Misty Lake, the Forest of Magic, the Bamboo Forest of the
+Lost, Youkai Mountain and the rest), Biomes O' Plenty's, and any other's. Each is named as the game's
+language names it (`biome.<mod>.<biome>`), shown with its mod, and found by the game's own generator
+search, as `/locate biome` finds it, in widening passes out to 32,768 blocks (the rarest Gensokyo
+biomes can be that far).
+
 ## Two parts
 
 Install both from the launcher's Mods page, then press Build:
@@ -38,8 +47,10 @@ own biome locator.
 
 `python3 tools/gen_naturescompass.py NaturesCompass-1.18.2-1.9.7-forge.jar content` writes the content mod
 from the original jar (its textures and item names). `cargo horizon-mod build` in `content/` makes the
-`.hmod`. `native/` is the native mod's source, built by the Horizon launcher (`native-build`);
-`python3 tools/packnative.py native naturescompass_native-1.9.7-horizon.2.hnmod` packs it.
+`.hmod`. `native-sdk/` is the native mod (an SDK package): copy the pinned Horizon SDK into
+`native-sdk/.horizon` and run `cargo horizon-mod build` there for the `.hmod`; `cargo test --lib` runs its
+tests, which check every biome Gensokyo Legacy places is listed and named (`tests/` holds its placement
+and names). `native/` is the old source, for Horizon before SDK native mods.
 
 ## Credits and licence
 

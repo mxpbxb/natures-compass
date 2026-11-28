@@ -1,0 +1,14 @@
+id = "naturescompass_native"
+name = "Nature's Compass"
+version = "1.9.7-horizon.4"
+description = "Find the nearest biome with a compass: every biome the world has, Gensokyo Legacy's and Biomes O' Plenty's included."
+authors = ["ChaosTheDude", "mxpbxb"]
+license = "CC-BY-NC-SA-4.0"
+api = "0.2"
+side = "both"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "8a2aacbe9fcb988655e6b790ea9d71e6a3a15722"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"
