@@ -3,12 +3,13 @@
 //! Right-click the compass for the biome screen: every biome of the world, vanilla's and the mods',
 //! in a list that scrolls, with a search field and sorting by name or by mod. Pick one and the
 //! server looks for the nearest of it from where you stand (the game's own biome search, as
-//! `/locate biome`). The compass then points at it, as a lodestone compass points at its
+//! `/locate biome`, a little each tick: `walk`). The compass then points at it, as a lodestone compass points at its
 //! lodestone, and while you hold it the line over the hotbar gives the biome, its coordinates, how
 //! far it is and which way to turn. Without the screen (a client that can't open it) a chest menu
 //! of the biomes, paged, does the same.
 
 mod ui;
+mod walk;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -360,6 +361,8 @@ struct Session {
 static SESSIONS: LazyLock<Mutex<HashMap<u128, Session>>> = LazyLock::new(Default::default);
 static PENDING: Mutex<VecDeque<(u128, Hand, String)>> = Mutex::new(VecDeque::new());
 static SEARCH: Mutex<Option<Search>> = Mutex::new(None);
+/// The search going on, a little each tick.
+static WALK: Mutex<Option<(Search, walk::Walk)>> = Mutex::new(None);
 static RESULT: Mutex<Option<(Search, Option<Found>)>> = Mutex::new(None);
 
 #[derive(Debug)]
@@ -416,42 +419,51 @@ pub fn nearby_saved_biome(
     nearest
 }
 
-/// Widening passes of the generator's search: (radius, column step), in blocks. Each stays within
-/// the API's sample budget (`BiomeSearch::MAX_SAMPLES`) with three heights per column. The wide
-/// ones reach the rarest pool biomes: Gensokyo Legacy's Tengu Settlement, Youkai Mountain Summit,
-/// Plain of the Past and Myouren Temple Barrens can lie 10,000 to 40,000 blocks out.
-const PASSES: [(i32, i32); 5] = [(1024, 16), (4096, 64), (8192, 128), (16384, 256), (32768, 512)];
-
-/// The nearest generated `biome` to `origin`: the same generator query as `/locate biome`, which
-/// knows every biome a mod places in the dimension (Gensokyo Legacy's pool, Biomes O' Plenty's).
-pub fn generated_biome(
-    host: &dyn ServerHost,
-    level: mod_api::LevelRef,
-    biome: &str,
-    origin: [i32; 3],
-) -> Option<[i32; 3]> {
-    PASSES.iter().find_map(|&(radius, step)| {
-        // A taller dimension than the budget allows at three heights is searched at one.
-        [128, 4096].iter().find_map(|&vertical| {
-            level
-                .find_closest_biome(host, biome, BiomeSearch::new(origin, radius, step, vertical))
-                .map(|found| found.position)
-        })
-    })
+/// Whose search is going on.
+fn walking() -> Option<u128> {
+    WALK.lock().ok()?.as_ref().map(|(search, _)| search.uuid)
 }
 
-/// Run the search `prepare_search` left: loaded chunks first, then the generator.
+/// A tick of the search going on, or the start of the one `prepare_search` left: loaded chunks
+/// first, then the generator.
 fn run_search(host: &mut dyn ServerHost) {
-    let Some(search) = take_search() else {
+    let going = WALK.lock().ok().and_then(|mut w| w.take());
+    let Some((search, mut walk)) = going.or_else(|| {
+        let search = take_search()?;
+        let walk = walk::Walk::new(&search.biome, search.at);
+        let (dimension, biome, origin) = search.target();
+        let near = host.level(dimension).and_then(|level| nearby_saved_biome(host, level, biome, origin));
+        if let Some([x, y, z]) = near {
+            finish_search(search, Some((x, Some(y), z)));
+            return None;
+        }
+        Some((search, walk))
+    }) else {
         return;
     };
-    let (dimension, biome, origin) = search.target();
-    let host: &dyn ServerHost = host;
-    let coords = host.level(dimension).and_then(|level| {
-        nearby_saved_biome(host, level, biome, origin)
-            .or_else(|| generated_biome(host, level, biome, origin))
-    });
-    finish_search(search, coords.map(|[x, y, z]| (x, Some(y), z)));
+    let Some(player) = host.player(search.uuid) else {
+        clear_search(search.uuid);
+        return;
+    };
+    let before = walk.looked();
+    let step = host.level(&search.dimension).map_or(walk::Step::Nothing, |level| walk.step(host, level, &search.biome));
+    match step {
+        walk::Step::Found([x, y, z]) => finish_search(search, Some((x, walk.under().then_some(y), z))),
+        walk::Step::Nothing => finish_search(search, None),
+        walk::Step::Going => {
+            if walk.looked() != before {
+                let _ = player.action_bar(
+                    host,
+                    Text::literal("Searching for ")
+                        .append(biome_text(&search.biome))
+                        .append(Text::literal(format!("... {} blocks out", walk.looked()))),
+                );
+            }
+            if let Ok(mut w) = WALK.lock() {
+                *w = Some((search, walk));
+            }
+        }
+    }
 }
 
 pub fn take_search() -> Option<Search> {
@@ -653,6 +665,10 @@ fn clear_search(uuid: u128) {
 }
 
 fn prepare_search(host: &mut dyn ServerHost) {
+    // One at a time.
+    if walking().is_some() {
+        return;
+    }
     let pending = PENDING.lock().ok().and_then(|mut queue| queue.pop_front());
     let Some((uuid, hand, biome)) = pending else {
         return;
@@ -701,7 +717,7 @@ fn write_result(host: &mut dyn ServerHost, search: Search, found: Option<Found>)
             host,
             Text::literal("Nature's Compass: no ")
                 .append(biome_text(&search.biome))
-                .append(Text::literal(" found nearby")),
+                .append(Text::literal(format!(" within {} blocks", walk::Walk::new(&search.biome, search.at).reach()))),
         );
         return;
     };
@@ -747,7 +763,12 @@ fn write_result(host: &mut dyn ServerHost, search: Search, found: Option<Found>)
 }
 
 fn hud(host: &mut dyn ServerHost) {
+    // Who is searching reads how far it is.
+    let busy = walking();
     for player in host.players().server_players() {
+        if busy == Some(player.uuid()) {
+            continue;
+        }
         let Some(f) = held(host, player, Hand::Main)
             .or_else(|| held(host, player, Hand::Off))
             .as_ref()
@@ -1051,6 +1072,9 @@ impl Hooks for Mod {
             pending.clear();
         }
         let _ = take_search();
+        if let Ok(mut walk) = WALK.lock() {
+            *walk = None;
+        }
         if let Ok(mut result) = RESULT.lock() {
             *result = None;
         }
@@ -1166,13 +1190,6 @@ mod tests {
         for b in &placed {
             assert!(shown.contains(b), "{b} not listed");
         }
-        for &(radius, step) in &PASSES {
-            let columns = (2 * (radius / step) + 1) as u64;
-            assert!(columns * columns * (383 / 128 + 1) as u64 <= BiomeSearch::MAX_SAMPLES);
-        }
-        // Each pass widens the last, and none steps over a pool's 1536-block region.
-        assert!(PASSES.windows(2).all(|w| w[0].0 < w[1].0));
-        assert!(PASSES.iter().all(|&(_, step)| step < 1536));
     }
 
     #[test]

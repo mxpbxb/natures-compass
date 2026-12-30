@@ -27,7 +27,7 @@ The list is every biome the world registers, so a biome mod's biomes appear with
 knowing about it: Gensokyo Legacy's 17 (Misty Lake, the Forest of Magic, the Bamboo Forest of the
 Lost, Youkai Mountain and the rest), Biomes O' Plenty's, and any other's. Each is named as the game's
 language names it (`biome.<mod>.<biome>`), shown with its mod, and found by the game's own generator
-search, as `/locate biome` finds it, in widening passes out to 32,768 blocks (the rarest Gensokyo
+search, as `/locate biome` finds it, a little each tick so the server never stops for it, out to 65,536 blocks (the rarest Gensokyo
 biomes can be that far).
 
 ## Two parts
